@@ -4,6 +4,8 @@
 #   qsub -v METHOD=full cluster/llava_eval.pbs
 #   qsub -v METHOD=B16  cluster/llava_eval.pbs
 #   qsub -v METHOD=B1   cluster/llava_eval.pbs
+#   qsub -v METHOD=ours_b1     cluster/llava_eval.pbs   (exact B=1 tokens, Stage 2 on CPU)
+#   qsub -v METHOD=ours_bxb32  cluster/llava_eval.pbs   (BxB at B=32, Stage 2 on CPU)
 # optional: BENCH=pope (or ocrbench), LIMIT=50 for a quick test
 # Results: runs/llava_eval/<METHOD>_<jobid>/  (answers, summary.json, log)
 #PBS -N llava_eval
@@ -15,7 +17,7 @@
 set -e
 cd "$PBS_O_WORKDIR"
 [ -f cluster/llava_eval.py ] || { echo "Submit from the repo root (no cluster/llava_eval.py in $PWD)"; exit 1; }
-[ -n "$METHOD" ] || { echo "Set METHOD: qsub -v METHOD=full|B16|B1 cluster/llava_eval.pbs"; exit 1; }
+[ -n "$METHOD" ] || { echo "Set METHOD: qsub -v METHOD=full|B16|B1|ours_b1|ours_bxb32 cluster/llava_eval.pbs"; exit 1; }
 [ -d playground/data/eval/pope ] && [ -d playground/data/eval/OCRBench ] || { echo "Missing playground/data/eval data (step 6)"; exit 1; }
 
 JOB=${PBS_JOBID%%.*}
