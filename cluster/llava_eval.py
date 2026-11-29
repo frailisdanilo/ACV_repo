@@ -36,7 +36,7 @@ CONV = "vicuna_v1"
 # method name -> (token batch size B, Stage-2 implementation). B None = unpruned.
 # impl None = the authors' own function (GPU); otherwise a pruner_core implementation on the CPU,
 # installed by cluster/llava_ours.py (Stage 1, similarity and Stage 3 stay the authors' GPU code).
-METHODS = {"full": (None, None), "B16": (16, None), "B1": (1, None),
+METHODS = {"full": (None, None), "B16": (16, None), "B1": (1, None), "B32": (32, None),
            "ours_b1": (1, "bxb_fast"),       # exact authors' B=1 tokens (checked by check_stage2.py)
            "ours_bxb32": (32, "bxb_fast")}   # BxB at B=32
 
