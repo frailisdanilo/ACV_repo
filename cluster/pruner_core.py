@@ -65,5 +65,156 @@ def paper_stage2(sim, spatial, pivots, R, tau0=0.8, B=16, nf=1.0/(24*2**0.5), la
                     break
     return selected
 
+# =====================================================================================
+# Dual-1D and BxB
+#
+# Shared idea (Dual-1D): instead of re-slicing sim[candidates][:, S] and dist[candidates][:, S]
+# for every batch, keep two vectors over all N tokens and update them when tokens are accepted:
+#     max_sim[c]  = max_{j in S} sim[c, j]        (only grows)
+#     min_dist[c] = min_{j in S} dist[c, j]       (only shrinks)
+# The authors' score of a candidate is then  max_sim[c] * (1 + lam * min_dist[c] * nf).
+# This is their value: their per-row spatial factor is >= 1, and multiplying by a
+# positive number preserves the order of floats, so max_j(sim[c,j] * f) == max_j(sim[c,j]) * f
+#
+# Variants:
+#   dual1d       plain batching. Must equal paper_stage2 for EVERY B.
+#   bxb          Dual-1D + intra-batch check: the passers of a batch are admitted best-first,
+#                each re-scored against S plus the passers already admitted in this batch.
+#                At B=1 it equals paper_stage2. Overflow: stop when R is reached (only passers).
+#   bxb_fast       same decisions, but skips batches that cannot admit anything: with the trackers
+#                fixed, all remaining candidates are scored in one vector operation and the walk
+#                jumps to the first batch that has a passer. Trackers only change on acceptance, so
+#                the skipped batches would have admitted nothing. Loop count ~ number of acceptances
+#                instead of number of batches. Must equal its non-fast twin exactly.
+# =====================================================================================
+
+ONE = np.float32(1.0)
+
+
+def _prep(sim, spatial, pivots, nf, lam):
+    #float32 copies (rows=candidate) and initial trackers from the pivots
+
+    sim = np.asarray(sim, dtype=np.float32)
+    spatial = np.asarray(sim, dtype=np.float32)
+    piv = [int(p) for p in pivots]
+    max_sim = sim[:, piv].max(axis=1) #[N] max over pivots of sim[c, pivot]
+    min_dist = spatial[:, piv].min(axis=1) #[N]
+    return sim, spatial, piv, max_sim, min_dist, np.float32(nf), np.float32(lam)
+
+def _tscore(max_sim, min_dist, nf32, lam32):
+    return max_sim*(ONE + lam32*(min_dist*nf32))
+
+def _bxb_admit(batch, bscore, room, thr32, sim, spatial, max_sim, min_dist, nf32, lam32):
+    #intra batch check
+
+    passers = np.flatnonzero(bscore < thr32)
+    if len(passers) == 0 or room <= 0:
+        return []
+
+    passers = passers[np.argsort(bscore[passers], kind="stable")]
+    acc = []
+    for p in passers:
+        c = int(batch[p])
+        if acc:
+            m = max(max_sim[c], sim[c, acc].max())
+            d = min(min_dist[c], spatial[c, acc].min())
+            s = np.float32(m) * (ONE + lam32*(np.float32(d)*nf32))
+
+            if not s < thr32:
+                continue
+
+        acc.append(c)
+        if len(acc) >= room:
+            break
+
+    return acc
+
+def _stage2(sim, spatial, pivots, R, tau0, B, nf, lam, bxb, fast):
+    sim, spatial, selected, max_sim, min_dist, nf32, lam32 = _prep(sim, spatial, pivots, nf, lam)
+    N = sim.shape[0]
+    is_sel = np.zeros(N, dtype=bool)
+    is_sel[selected] = True
+
+    def accept(ids):
+        nonlocal max_sim, min_dist
+        ids = list(ids)
+        selected.extend(ids)
+        is_sel[ids] = True
+        max_sim = np.maximum(max_sim, sim[:,ids].max(axis=1)) 
+        min_dist = np.minimum(min_dist, spatial[:, ids].min(axis=1))
+
+    def admit(batch, bsc, thr32):
+        #paper's batch rule
+        room = R - len(selected)
+        if bxb:
+            return _bxb_admit(batch, bsc, room, thr32, sim, spatial, max_sim, min_dist, nf32, lam32)
+        
+        valid = batch[bsc < thr32]
+        if len(selected) + len(valid) > R:
+            valid = batch[np.argsort(-(ONE - bsc), kind="stable")[:room]]
+        return valid
+
+    threshold, pre_num = tau0 - 1.0, 0
+
+    while len(selected) < R:
+        if pre_num == len(selected):
+            break
+
+        pre_num = len(selected)
+        threshold = threshold + 0.1
+        thr32 = np.float32(threshold)
+        candidates = np.flatnonzero(~is_sel)
+        if len(candidates) == 0:
+            break
+
+        nondup = ONE - _tscore(max_sim[candidates], min_dist[candidates], nf32, lam32)
+        order = candidates[np.argsort(-nondup, kind="stable")]
+        L = len(order)
+
+        if not fast:
+            for i in range(0, L, B):
+                if i == B and pre_num == len(selected):
+                    break
+                batch = order[i:i+B]
+                ids = admit(batch, _tscore(max_sim[batch], min_dist[batch], nf32, lam32), thr32)
+                if len(ids):
+                    accept(ids)
+                    if len(selected) >= R:
+                        break
+        else:
+            pos = 0                                                          
+            while pos < L:
+                rest = order[pos:]
+                passing = _tscore(max_sim[rest], min_dist[rest], nf32, lam32) < thr32
+                if not passing.any():
+                    break                                                     
+                start = (pos + int(np.argmax(passing))) // B * B              # batch holding the first passer
+                if pos == 0 and start >= B:
+                    break
+                batch = order[start:start + B]
+                ids = admit(batch, _tscore(max_sim[batch], min_dist[batch], nf32, lam32), thr32)
+                if len(ids):
+                    accept(ids)
+                    if len(selected) >= R:
+                        break
+                pos = start + B
+    return selected
+
+
+def dual1d_stage2(sim, spatial, pivots, R, tau0=0.8, B=16, nf=1.0 / (24 * 2 ** 0.5), lam=0.5):
+    return _stage2(sim, spatial, pivots, R, tau0, B, nf, lam, bxb=False, fast=False)
+
+
+def bxb_stage2(sim, spatial, pivots, R, tau0=0.8, B=16, nf=1.0 / (24 * 2 ** 0.5), lam=0.5):
+    return _stage2(sim, spatial, pivots, R, tau0, B, nf, lam, bxb=True, fast=False)
+
+
+def dual1d_fast_stage2(sim, spatial, pivots, R, tau0=0.8, B=16, nf=1.0 / (24 * 2 ** 0.5), lam=0.5):
+    return _stage2(sim, spatial, pivots, R, tau0, B, nf, lam, bxb=False, fast=True)
+
+
+def bxb_fast_stage2(sim, spatial, pivots, R, tau0=0.8, B=16, nf=1.0 / (24 * 2 ** 0.5), lam=0.5):
+    return _stage2(sim, spatial, pivots, R, tau0, B, nf, lam, bxb=True, fast=True)
+
 
 IMPLEMENTATIONS = {"paper": paper_stage2}
