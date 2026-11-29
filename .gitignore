@@ -6,3 +6,5 @@ logs/
 *.safetensors
 *.bin
 *.ptplayground/data/eval
+runs/
+*.pt
