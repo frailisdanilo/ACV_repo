@@ -217,4 +217,5 @@ def bxb_fast_stage2(sim, spatial, pivots, R, tau0=0.8, B=16, nf=1.0 / (24 * 2 **
     return _stage2(sim, spatial, pivots, R, tau0, B, nf, lam, bxb=True, fast=True)
 
 
-IMPLEMENTATIONS = {"paper": paper_stage2}
+IMPLEMENTATIONS = {"paper": paper_stage2, "dual1d": dual1d_stage2, "bxb": bxb_stage2,
+                   "dual1d_fast": dual1d_fast_stage2, "bxb_fast": bxb_fast_stage2}
