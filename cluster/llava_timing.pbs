@@ -1,0 +1,40 @@
+#!/bin/bash
+# Clean timing of all configurations (LLaVA-1.5-7B), one process, one GPU, whole node reserved.
+# Submit FROM THE REPO ROOT:   qsub cluster/llava_timing.pbs
+# optional: -v POPE=600,OCR=200,CONFIGS=full,B1,B16,B32,ours_b1,ours_bxb32
+# Results: runs/llava_timing/<jobid>/ (timing.jsonl, summary.json, log.txt)
+#PBS -N llava_timing
+#PBS -q shortGPUQ
+#PBS -l select=1:ncpus=16:mem=64gb:ngpus=2:gpu_type=H100
+#PBS -l place=excl
+#PBS -l walltime=02:00:00
+#PBS -j oe
+
+set -e
+cd "$PBS_O_WORKDIR"
+[ -f cluster/llava_timing.py ] || { echo "Submit from the repo root"; exit 1; }
+
+JOB=${PBS_JOBID%%.*}
+OUT=runs/llava_timing/$JOB
+mkdir -p "$OUT"
+exec > "$OUT/log.txt" 2>&1
+
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate vlmp-llava
+export HF_HOME=$HOME/hf_cache HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+export GIT_COMMIT=$(git rev-parse --short HEAD)
+
+echo "node: $(hostname) | commit: $GIT_COMMIT | job: $PBS_JOBID"
+echo "--- GPUs and running GPU processes at start (the node should be ours alone) ---"
+nvidia-smi --query-gpu=index,name,memory.used,utilization.gpu --format=csv
+nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv
+# whole node reserved: use GPU 0 only
+export CUDA_VISIBLE_DEVICES=0
+echo "using GPU index: CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
+
+python -u cluster/llava_timing.py --out "$OUT" --pope "${POPE:-600}" --ocrbench "${OCR:-200}" \
+       ${CONFIGS:+--configs "$CONFIGS"}
+
+echo "--- GPU processes at the end ---"
+nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv
