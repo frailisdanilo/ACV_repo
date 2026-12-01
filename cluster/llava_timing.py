@@ -1,4 +1,5 @@
-"""Clean timing of all pruning configurations on LLaVA-1.5-7B, in ONE process on ONE GPU.
+"""
+Clean timing of all pruning configurations on LLaVA-1.5-7B, in ONE process on ONE GPU.
 
 Why a separate run: the quality runs were timed on different nodes, sometimes with two jobs on
 one GPU. Here every configuration runs in the same process, on the same GPU, on the same
@@ -12,9 +13,6 @@ Per question and configuration it measures (GPU-synchronised, after a warm-up):
   select_ms   time inside get_retained_image_token (all stages, during the answer run)
   stage2_ms   CPU Stage 2 alone (our configurations only), copy_ms: GPU->CPU copy of the similarity
 Images and prompts are prepared once, before timing, so only the model is timed.
-
-Run from the repo root on a GPU node (the job script reserves the whole node):
-    python cluster/llava_timing.py --out runs/llava_timing/test --pope 600 --ocrbench 200
 """
 import argparse
 import json
@@ -39,7 +37,13 @@ import llava_ours                                                          # noq
 
 # name -> (token batch B or None for unpruned, Stage-2 implementation or None for the authors' GPU code)
 CONFIGS = {"full": (None, None), "B1": (1, None), "B16": (16, None), "B32": (32, None),
-           "ours_b1": (1, "bxb_fast"), "ours_bxb32": (32, "bxb_fast")}
+           "ours_b1": (1, "bxb_fast"), "ours_bxb32": (32, "bxb_fast"),
+           # your algorithm WITHOUT skip-ahead (normal batch-by-batch walk), NumPy on the CPU
+           "dual1d_b1": (1, "dual1d"),    # at B=1 BxB has nothing to re-check, so this is your version at B=1
+           "bxb32": (32, "bxb")}
+
+# (without skip-ahead, with skip-ahead): same tokens, so only time can differ
+SKIP_AHEAD_PAIRS = [("dual1d_b1", "ours_b1"), ("bxb32", "ours_bxb32")]
 
 
 def evenly(items, n):
@@ -199,9 +203,21 @@ def main():
                       f"[{sb[c][f'speedup_vs_{ref}_ttft_ms'][1]:.2f}, {sb[c][f'speedup_vs_{ref}_ttft_ms'][2]:.2f}] | "
                       f"answer x{sb[c][f'speedup_vs_{ref}_answer_ms'][0]:.2f} "
                       f"[{sb[c][f'speedup_vs_{ref}_answer_ms'][1]:.2f}, {sb[c][f'speedup_vs_{ref}_answer_ms'][2]:.2f}]")
-        if "B1" in configs and "ours_b1" in configs:
-            same = sum(by["B1"][i]["answer"] == by["ours_b1"][i]["answer"] for i in ids)
-            print(f"  sanity: ours_b1 answers identical to B1 on {same}/{len(ids)}")
+        print("  skip-ahead effect (same tokens; >1 = skip-ahead is faster)")
+        for plain, fast in SKIP_AHEAD_PAIRS:
+            if plain in configs and fast in configs:
+                for key in ("ttft_ms", "answer_ms"):
+                    m, lo, hi = boot_ratio([by[plain][i][key] for i in ids], [by[fast][i][key] for i in ids])
+                    sb[fast][f"speedup_vs_{plain}_{key}"] = [m, lo, hi]
+                s2 = lambda c: statistics.median([by[c][i]["stage2_ms"] for i in ids])
+                print(f"    {fast:11s} vs {plain:10s}: TTFT x{sb[fast][f'speedup_vs_{plain}_ttft_ms'][0]:.3f} "
+                      f"[{sb[fast][f'speedup_vs_{plain}_ttft_ms'][1]:.3f}, {sb[fast][f'speedup_vs_{plain}_ttft_ms'][2]:.3f}] | "
+                      f"CPU Stage 2 median {s2(plain):.2f} -> {s2(fast):.2f} ms")
+        # sanity: configs that must select the same tokens must give the same answers
+        for a, b in [("B1", "ours_b1"), ("B1", "dual1d_b1"), ("bxb32", "ours_bxb32")]:
+            if a in configs and b in configs:
+                same = sum(by[a][i]["answer"] == by[b][i]["answer"] for i in ids)
+                print(f"  sanity: {b} answers identical to {a} on {same}/{len(ids)}")
         summary[bench] = sb
     json.dump(summary, open(f"{args.out}/summary.json", "w"), indent=2)
     print(f"\nsaved to {args.out}/")
