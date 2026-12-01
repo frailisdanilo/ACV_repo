@@ -1,13 +1,13 @@
 #!/bin/bash
 # Clean timing of all configurations (LLaVA-1.5-7B), one process, one GPU, whole node reserved.
 # Submit FROM THE REPO ROOT:   qsub cluster/llava_timing.pbs
-# optional: -v POPE=600,OCR=200,CONFIGS=full,B1,B16,B32,ours_b1,ours_bxb32
+# optional: -v POPE=600,OCR=200,CONFIGS=full,B1,B16,B32,ours_b1,ours_bxb32,dual1d_b1,bxb32
 # Results: runs/llava_timing/<jobid>/ (timing.jsonl, summary.json, log.txt)
 #PBS -N llava_timing
 #PBS -q shortGPUQ
 #PBS -l select=1:ncpus=16:mem=64gb:ngpus=2:gpu_type=H100
 #PBS -l place=excl
-#PBS -l walltime=02:00:00
+#PBS -l walltime=03:00:00
 #PBS -j oe
 
 set -e
