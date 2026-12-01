@@ -27,6 +27,8 @@ stats = {"stage2_ms": [], "copy_ms": []}
 
 
 def install(inner, impl="bxb_fast", B=1):
+    if impl == "random":
+        return _install_random(inner)
     on_gpu = impl in GPU_IMPLEMENTATIONS          # pruner_gpu: Stage 2 stays on the GPU (no copy)
     if not on_gpu and impl not in IMPLEMENTATIONS:
         raise ValueError(f"unknown implementation {impl}; available: {list(IMPLEMENTATIONS) + list(GPU_IMPLEMENTATIONS)}")
@@ -102,6 +104,27 @@ def install(inner, impl="bxb_fast", B=1):
             last_layer_state[0, rows] = 0.3 * last_layer_state[0, rows] + 0.7 * aggregated[update]
 
         kept = torch.tensor([start + i for i in sorted(selected)], device=device)
+        return kept, last_layer_state
+
+    inner.get_retained_image_token = get_retained_image_token
+    return get_retained_image_token
+
+
+def _install_random(inner):
+    """Speed floor: keep R random image tokens, skip Stages 1-3 entirely (no similarity, no merging).
+    Same number of kept tokens and same pruning layer as VLM-Pruner, so the gap between this and a
+    pruning method is that method's whole selection overhead. Quality is meaningless (random tokens)."""
+    gen = {}
+
+    def get_retained_image_token(config, last_layer_state, any_states):
+        cfg = config.VLMPruner_config
+        start, length = cfg["image_token_start_index"], cfg["image_token_length"]
+        R = round(length * (1 - cfg["reduction_ratio"]))
+        device = last_layer_state.device
+        if device not in gen:
+            gen[device] = torch.Generator(device=device).manual_seed(0)
+        idx = torch.randperm(length, device=device, generator=gen[device])[:R]
+        kept = start + torch.sort(idx).values
         return kept, last_layer_state
 
     inner.get_retained_image_token = get_retained_image_token

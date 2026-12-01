@@ -45,7 +45,9 @@ CONFIGS = {"full": (None, None), "B1": (1, None), "B16": (16, None), "B32": (32,
            "bxb32": (32, "bxb"),
            # same algorithm with Stage 2 kept on the GPU (pruner_gpu): no CPU copy, no NumPy
            "bxb_gpu32": (32, "bxb_gpu"),
-           "dual1d_gpu_b1": (1, "dual1d_gpu")}
+           "dual1d_gpu_b1": (1, "dual1d_gpu"),
+           # speed floor: R random tokens, no Stage 1/2/3 (quality meaningless)
+           "random": (1, "random")}
 
 # (reference, other): same tokens, so only time can differ. >1 = `other` is faster.
 PAIRS = [("dual1d_b1", "ours_b1", "skip-ahead, B=1"), ("bxb32", "ours_bxb32", "skip-ahead, B=32"),
