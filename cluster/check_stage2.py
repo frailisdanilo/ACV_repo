@@ -1,7 +1,23 @@
-"""
-Check a Stage-2 implementation against the authors' kept tokens, on the CPU.
+"""Check Stage-2 implementations on captured LLaVA data, on the CPU (login node is fine).
 
-For every captured image and every batch size that was captured, runs the chosen implementation from cluster/pruner_core.py on the authors' exact pivots/similarity/spatial matrices and compares the kept set with the authors' result.
+Uses the files written by cluster/llava_capture.py: the authors' exact pivots, similarity and
+spatial matrices, and the authors' own kept sets for B=1 and B=16.
+
+For each implementation from cluster/pruner_core.py and each batch size it reports
+  - identical kept sets vs a reference: the authors' result at the same B (default), or another
+    implementation run on the same inputs (--against <impl>)
+  - Jaccard overlap with the authors' B=1 set (how close to sequential selection)
+  - CPU time per image (best of --repeat runs, median over images)
+
+Run from the repo root:
+    python cluster/check_stage2.py runs/llava_capture/<jobid>                         # paper, captured B
+    python cluster/check_stage2.py runs/llava_capture/<jobid> --impl dual1d,dual1d_fast --B 1,16
+    python cluster/check_stage2.py runs/llava_capture/<jobid> --impl bxb --B 1          # must equal authors' B=1
+    python cluster/check_stage2.py runs/llava_capture/<jobid> --impl bxb_fast --against bxb --B 1,16,32
+    python cluster/check_stage2.py runs/llava_capture/<jobid> --impl paper,bxb,bxb_fast --B 16,32   # Jaccard to B=1
+
+Expected: dual1d and dual1d_fast identical to the authors at every captured B; bxb and bxb_fast
+identical to the authors at B=1; bxb_fast identical to bxb (--against bxb) at every B.
 """
 import argparse
 import glob
@@ -14,7 +30,12 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pruner_core import IMPLEMENTATIONS  # noqa: E402
+from pruner_core import IMPLEMENTATIONS as CPU_IMPLEMENTATIONS  # noqa: E402
+from pruner_gpu import GPU_IMPLEMENTATIONS, numpy_api  # noqa: E402
+
+# torch versions (bxb_gpu, dual1d_gpu) take the same NumPy inputs here; they run on the GPU if there
+# is one, else on the CPU (same decisions either way, so the login node can check them too)
+IMPLEMENTATIONS = dict(CPU_IMPLEMENTATIONS, **{k: numpy_api(v) for k, v in GPU_IMPLEMENTATIONS.items()})
 
 
 def jaccard(a, b):

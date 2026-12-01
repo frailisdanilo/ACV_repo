@@ -21,15 +21,18 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pruner_core import IMPLEMENTATIONS  # noqa: E402
+from pruner_gpu import GPU_IMPLEMENTATIONS  # noqa: E402
 
 stats = {"stage2_ms": [], "copy_ms": []}
 
 
 def install(inner, impl="bxb_fast", B=1):
-    if impl not in IMPLEMENTATIONS:
-        raise ValueError(f"unknown implementation {impl}; available: {list(IMPLEMENTATIONS)}")
-    stage2 = IMPLEMENTATIONS[impl]
+    on_gpu = impl in GPU_IMPLEMENTATIONS          # pruner_gpu: Stage 2 stays on the GPU (no copy)
+    if not on_gpu and impl not in IMPLEMENTATIONS:
+        raise ValueError(f"unknown implementation {impl}; available: {list(IMPLEMENTATIONS) + list(GPU_IMPLEMENTATIONS)}")
+    stage2 = GPU_IMPLEMENTATIONS[impl] if on_gpu else IMPLEMENTATIONS[impl]
     cache = {}                                    # spatial matrix per image-token count (fixed grid)
+    cache_gpu = {}
 
     def get_retained_image_token(config, last_layer_state, any_states):
         norm_factor = 1.0 / (24 * math.sqrt(2))   # authors' value (LLaVA-1.5: 24x24 grid)
@@ -60,13 +63,22 @@ def install(inner, impl="bxb_fast", B=1):
             pos = inner.get_spatial_pos(torch.arange(length, device=device))
             cache[length] = torch.cdist(pos, pos).cpu().numpy()
 
-        # ---- Stage 2 on the CPU
+        if on_gpu and length not in cache_gpu:
+            cache_gpu[length] = torch.from_numpy(cache[length]).to(device)
+
+        # ---- Stage 2: on the CPU (pruner_core) or on the GPU (pruner_gpu)
         torch.cuda.synchronize(); t = time.perf_counter()
-        sim_cpu = sim_all.cpu().numpy()           # fp16 [N, N]
-        piv_cpu = pivots.tolist()
-        t_copy = time.perf_counter()
-        selected = stage2(sim_cpu, cache[length], piv_cpu, R, tau0=cfg["threshold"], B=B,
-                          nf=norm_factor, lam=0.5)
+        if on_gpu:
+            t_copy = t                            # nothing copied
+            selected = stage2(sim_all, cache_gpu[length], pivots, R, tau0=cfg["threshold"], B=B,
+                              nf=norm_factor, lam=0.5)
+            torch.cuda.synchronize()
+        else:
+            sim_cpu = sim_all.cpu().numpy()       # fp16 [N, N]
+            piv_cpu = pivots.tolist()
+            t_copy = time.perf_counter()
+            selected = stage2(sim_cpu, cache[length], piv_cpu, R, tau0=cfg["threshold"], B=B,
+                              nf=norm_factor, lam=0.5)
         t_end = time.perf_counter()
         stats["copy_ms"].append(1000 * (t_copy - t))
         stats["stage2_ms"].append(1000 * (t_end - t_copy))

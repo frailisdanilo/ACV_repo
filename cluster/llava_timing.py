@@ -1,5 +1,4 @@
-"""
-Clean timing of all pruning configurations on LLaVA-1.5-7B, in ONE process on ONE GPU.
+"""Clean timing of all pruning configurations on LLaVA-1.5-7B, in ONE process on ONE GPU.
 
 Why a separate run: the quality runs were timed on different nodes, sometimes with two jobs on
 one GPU. Here every configuration runs in the same process, on the same GPU, on the same
@@ -13,6 +12,9 @@ Per question and configuration it measures (GPU-synchronised, after a warm-up):
   select_ms   time inside get_retained_image_token (all stages, during the answer run)
   stage2_ms   CPU Stage 2 alone (our configurations only), copy_ms: GPU->CPU copy of the similarity
 Images and prompts are prepared once, before timing, so only the model is timed.
+
+Run from the repo root on a GPU node (the job script reserves the whole node):
+    python cluster/llava_timing.py --out runs/llava_timing/test --pope 600 --ocrbench 200
 """
 import argparse
 import json
@@ -40,10 +42,17 @@ CONFIGS = {"full": (None, None), "B1": (1, None), "B16": (16, None), "B32": (32,
            "ours_b1": (1, "bxb_fast"), "ours_bxb32": (32, "bxb_fast"),
            # your algorithm WITHOUT skip-ahead (normal batch-by-batch walk), NumPy on the CPU
            "dual1d_b1": (1, "dual1d"),    # at B=1 BxB has nothing to re-check, so this is your version at B=1
-           "bxb32": (32, "bxb")}
+           "bxb32": (32, "bxb"),
+           # same algorithm with Stage 2 kept on the GPU (pruner_gpu): no CPU copy, no NumPy
+           "bxb_gpu32": (32, "bxb_gpu"),
+           "dual1d_gpu_b1": (1, "dual1d_gpu")}
 
-# (without skip-ahead, with skip-ahead): same tokens, so only time can differ
-SKIP_AHEAD_PAIRS = [("dual1d_b1", "ours_b1"), ("bxb32", "ours_bxb32")]
+# (reference, other): same tokens, so only time can differ. >1 = `other` is faster.
+PAIRS = [("dual1d_b1", "ours_b1", "skip-ahead, B=1"), ("bxb32", "ours_bxb32", "skip-ahead, B=32"),
+         ("bxb32", "bxb_gpu32", "GPU instead of CPU, B=32"), ("dual1d_b1", "dual1d_gpu_b1", "GPU instead of CPU, B=1")]
+# (a, b) that must give identical answers
+SAME = [("B1", "ours_b1"), ("B1", "dual1d_b1"), ("bxb32", "ours_bxb32"), ("bxb32", "bxb_gpu32"),
+        ("B1", "dual1d_gpu_b1")]
 
 
 def evenly(items, n):
@@ -75,7 +84,10 @@ def main():
     ap.add_argument("--pivots", type=int, default=4)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    configs = [c.strip() for c in args.configs.split(",") if c.strip()]
+    configs = [c.strip() for c in args.configs.replace("+", ",").split(",") if c.strip()]   # "+" works with qsub -v
+    for c in configs:
+        if c not in CONFIGS:
+            raise SystemExit(f"unknown config {c}; available: {list(CONFIGS)}")
 
     import transformers
     env = {"torch": torch.__version__, "transformers": transformers.__version__, "gpu": torch.cuda.get_device_name(0),
@@ -178,7 +190,7 @@ def main():
         by = {c: {r["id"]: r for r in rb if r["config"] == c} for c in configs}
         ids = sorted(set.intersection(*[set(v) for v in by.values()]))
         print(f"\n[{bench}] {len(ids)} questions, medians (ms)")
-        print(f"  {'config':11s} {'TTFT':>7s} {'answer':>7s} {'select':>7s} {'CPU S2':>7s} {'copy':>6s}")
+        print(f"  {'config':13s} {'TTFT':>7s} {'answer':>7s} {'select':>7s} {'CPU S2':>7s} {'copy':>6s}")
         sb = {}
         for c in configs:
             col = lambda key: [by[c][i][key] for i in ids]
@@ -187,7 +199,7 @@ def main():
             if CONFIGS[c][1]:
                 row["stage2_ms"] = statistics.median(col("stage2_ms")); row["copy_ms"] = statistics.median(col("copy_ms"))
             sb[c] = row
-            print(f"  {c:11s} {row['ttft_ms']:7.1f} {row['answer_ms']:7.1f} {row['select_ms']:7.1f} "
+            print(f"  {c:13s} {row['ttft_ms']:7.1f} {row['answer_ms']:7.1f} {row['select_ms']:7.1f} "
                   f"{row.get('stage2_ms', float('nan')):7.2f} {row.get('copy_ms', float('nan')):6.2f}")
         print("  paired speed-ups (geometric mean of per-question ratios, 95% CI; >1 = faster than reference)")
         for ref in ("full", "B1", "B16"):
@@ -199,22 +211,21 @@ def main():
                 for key in ("ttft_ms", "answer_ms"):
                     m, lo, hi = boot_ratio([by[ref][i][key] for i in ids], [by[c][i][key] for i in ids])
                     sb[c][f"speedup_vs_{ref}_{key}"] = [m, lo, hi]
-                print(f"    {c:11s} vs {ref:5s}: TTFT x{sb[c][f'speedup_vs_{ref}_ttft_ms'][0]:.2f} "
+                print(f"    {c:13s} vs {ref:5s}: TTFT x{sb[c][f'speedup_vs_{ref}_ttft_ms'][0]:.2f} "
                       f"[{sb[c][f'speedup_vs_{ref}_ttft_ms'][1]:.2f}, {sb[c][f'speedup_vs_{ref}_ttft_ms'][2]:.2f}] | "
                       f"answer x{sb[c][f'speedup_vs_{ref}_answer_ms'][0]:.2f} "
                       f"[{sb[c][f'speedup_vs_{ref}_answer_ms'][1]:.2f}, {sb[c][f'speedup_vs_{ref}_answer_ms'][2]:.2f}]")
-        print("  skip-ahead effect (same tokens; >1 = skip-ahead is faster)")
-        for plain, fast in SKIP_AHEAD_PAIRS:
-            if plain in configs and fast in configs:
+        print("  same tokens, different implementation (>1 = second is faster)")
+        for ref, oth, label in PAIRS:
+            if ref in configs and oth in configs:
                 for key in ("ttft_ms", "answer_ms"):
-                    m, lo, hi = boot_ratio([by[plain][i][key] for i in ids], [by[fast][i][key] for i in ids])
-                    sb[fast][f"speedup_vs_{plain}_{key}"] = [m, lo, hi]
+                    m, lo, hi = boot_ratio([by[ref][i][key] for i in ids], [by[oth][i][key] for i in ids])
+                    sb[oth][f"speedup_vs_{ref}_{key}"] = [m, lo, hi]
                 s2 = lambda c: statistics.median([by[c][i]["stage2_ms"] for i in ids])
-                print(f"    {fast:11s} vs {plain:10s}: TTFT x{sb[fast][f'speedup_vs_{plain}_ttft_ms'][0]:.3f} "
-                      f"[{sb[fast][f'speedup_vs_{plain}_ttft_ms'][1]:.3f}, {sb[fast][f'speedup_vs_{plain}_ttft_ms'][2]:.3f}] | "
-                      f"CPU Stage 2 median {s2(plain):.2f} -> {s2(fast):.2f} ms")
-        # sanity: configs that must select the same tokens must give the same answers
-        for a, b in [("B1", "ours_b1"), ("B1", "dual1d_b1"), ("bxb32", "ours_bxb32")]:
+                print(f"    {label:25s} {oth:13s} vs {ref:9s}: TTFT x{sb[oth][f'speedup_vs_{ref}_ttft_ms'][0]:.3f} "
+                      f"[{sb[oth][f'speedup_vs_{ref}_ttft_ms'][1]:.3f}, {sb[oth][f'speedup_vs_{ref}_ttft_ms'][2]:.3f}] | "
+                      f"Stage 2 median {s2(ref):.2f} -> {s2(oth):.2f} ms")
+        for a, b in SAME:
             if a in configs and b in configs:
                 same = sum(by[a][i]["answer"] == by[b][i]["answer"] for i in ids)
                 print(f"  sanity: {b} answers identical to {a} on {same}/{len(ids)}")
